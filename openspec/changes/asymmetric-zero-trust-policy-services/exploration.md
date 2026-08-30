@@ -1,0 +1,64 @@
+## Exploration: criptografía asimétrica, políticas Zero Trust por tenant y separación de Notary/Audit
+
+### Current State
+- El gateway `zerotrust-api` valida JWT HS256 emitido por `auth-api` y firma cada request hacia `vault-api` con HMAC-SHA256 mediante `x-zt-*` (`ZeroTrust/zerotrust-api/src/modules/gateway/gateway.controller.ts`, `src/common/crypto/hmac-signer.ts`). `vault-api` verifica la firma, timestamp y nonce antes de registrar replay (`securechain-vault/vault-api/src/common/zt/zt-verify.ts`, `src/common/guards/jwt-auth.guard.ts`). El secreto `ZT_HMAC_SECRET` está compartido entre ambos servicios y aparece como default inseguro en `docker-compose.yml`.
+- Las llamadas internas entre `auth-api`, `zerotrust-api`, `vault-api` y `billing-api` usan un header de secreto compartido más una firma HMAC-SHA256, con timestamp/nonce y replay protection (`auth/auth-api/src/common/guards/internal-service.guard.ts` y los clientes `src/common/modules/*`). Esto es una segunda superficie distinta de la firma gateway->Vault; no conviene migrarlas implícitamente como si fueran el mismo protocolo.
+- `zerotrust-api` evalúa primero una policy compilada en `PolicyStoreService`, que es un `Map` en memoria; luego usa reglas hardcoded por upstream/ruta/rol y entitlements obtenidos desde `auth-api` (`ZeroTrust/zerotrust-api/src/modules/policy/policy.service.ts`). `PUT/GET/DELETE /policies/:tenantId` valida el schema Zod, pero el controller no tiene guardas de autenticación/autorización visibles (`policy-store.controller.ts`). El estado se pierde al reiniciar.
+- `auth-api` es dueño de tenants y memberships. Tiene `zt_policies_enabled` en `Tenant`, pero el modelo de membresía sólo contempla `OWNER`, `ADMIN`, `MEMBER`; la administración tenant-scoped usa `AccessJwtGuard`, `RolesGuard` y `TenantScopeGuard` (`auth/auth-api/src/modules/tenants/*`, `memberships/entities/tenant-membership.entity.ts`). No existe aún un ownership persistente de policy custom.
+- `vault-api` contiene los módulos `audit`, `notary` y `anchor`. Audit ya persiste un trail append-only encadenado por scope/tenant, serializa/hashéa eventos y evita carreras con `pg_advisory_xact_lock` (`securechain-vault/vault-api/src/modules/audit/audit.service.ts`). Notary no tiene records propios: proyecta el estado del documento y llama a `AnchorService`, con entitlement consultado a `auth-api` (`src/modules/notary/notary.service.ts`). Ambos módulos están registrados dentro de `AppModule`/Vault y Notary importa `AuditModule`.
+- La documentación de arquitectura ya define `notary-api` como dueño de records, provider refs y estados de certificación, sin ser dueño de archivos; y `audit-api` como dueño del trail transversal, hashes, retención y exportación (`docs/architecture/target-state/notary-api.md`, `audit-api.md`). El roadmap marca ambos como futuro, con Notary hoy embebido y Audit local de Vault.
+- Los submódulos son repositorios independientes (`.gitmodules`), por lo que una entrega coordinada implica cambios versionados y contratos compatibles en varios repositorios, además de compose/documentación en este agregador.
+
+### Affected Areas
+- `ZeroTrust/zerotrust-api/src/common/crypto/*`, `src/modules/gateway/*`, `src/common/zt/*` — reemplazo del protocolo gateway->downstream, canonicalización, headers, key-id/rotación y verificación.
+- `securechain-vault/vault-api/src/common/zt/*`, `src/common/guards/jwt-auth.guard.ts`, `src/config/zt.config.ts`, tests `test/utils/zt.ts` — validación asimétrica, anti-replay y compatibilidad/rollout del receptor.
+- `auth/auth-api/src/common/guards/internal-service.guard.ts`, `src/common/modules/billing-metering/*` y equivalentes en `zerotrust-api`, `vault-api`, `billing-api` — migración separada de autenticación service-to-service si el objetivo incluye todos los HMAC compartidos.
+- `auth/auth-api/src/modules/tenants`, `memberships`, migraciones y `src/modules/internal` — ownership persistente de políticas, endpoints tenant-scoped, roles/capabilities y auditoría de cambios.
+- `ZeroTrust/zerotrust-api/src/modules/policy/*`, `policy-generator/*`, configuración y tests — lectura/versionado/cache/invalidation de policies por tenant, deny-by-default, validación semántica y enforcement administrativo.
+- `securechain-vault/vault-api/src/modules/notary/*`, `anchor/*`, `database/entities/document.entity.ts` y `src/app.module.ts` — extracción gradual de records/lifecycle Notary sin trasladar archivos ni memberships.
+- `securechain-vault/vault-api/src/modules/audit/*`, entidades/migraciones/interceptors/decorators y `src/app.module.ts` — extracción del trail, ingesta multi-servicio, idempotencia, ordering por scope, retención y consulta.
+- `docker-compose.yml`, `docker-compose.prod.yml`, `.env`/secret injection, README y `docs/architecture/*` — nuevos key pairs, key IDs, distribución de claves públicas, health/dependency wiring y contratos operativos.
+- `sytadel-app/src/features/access`, `settings`, `audit`, clientes server-side y `mcp-server/src/*` — sólo si se exponen administración de policies, vistas de Audit/Notary o nuevos endpoints; no son necesarios para el primer corte de protocolo.
+
+### Approaches
+1. **Migración coordinada por capas, con compatibilidad temporal** — definir un contrato de firma versionado (por ejemplo, Ed25519 con `keyId`, canonical request, timestamp, nonce y hash de body), publicar la clave pública del receptor y rotar primero gateway->Vault; después migrar service-to-service. Persistir policy en `auth-api` o un policy store explícito, con Zero Trust como evaluador/cache. Extraer primero Notary como servicio detrás de un contrato de hash/document reference y luego Audit como servicio transversal mediante outbox/ingesta idempotente.
+   - Pros: limita blast radius, permite rollback por consumidor, mantiene anti-replay y evita que una extracción cambie ownership de archivos o identidad; cada corte puede probarse en RED-GREEN-REFACTOR.
+   - Cons: exige versionar protocolo, key rotation y doble lectura/escritura temporal; requiere coordinación entre repositorios.
+   - Effort: High.
+
+2. **Cambio único big-bang de plataforma** — cambiar criptografía, persistencia/administración de policies y crear ambos servicios en una única entrega, actualizando gateway, compose, app y todos los consumidores juntos.
+   - Pros: elimina rápido los estados intermedios y deja una topología final única.
+   - Cons: mezcla migración de seguridad, modelo de autorización, ownership de datos y migraciones; rollback difícil, alto riesgo de pérdida de acceso/evidencia y supera claramente el presupuesto de 400 líneas por revisión.
+   - Effort: Very high.
+
+3. **Usar mTLS/service mesh y dejar HMAC de aplicación** — delegar autenticación de transporte a certificados/workload identities, conservando HMAC como firma de contexto de negocio o eliminándolo sólo para tráfico interno confiable.
+   - Pros: identidad de workload y rotación pueden salir del código; defensa fuerte a nivel transporte.
+   - Cons: no resuelve por sí solo la integridad end-to-end del contexto `tenant/user/roles` ni el anti-replay de la petición; agrega dependencia operativa de mesh/PKI y no coincide con el requisito explícito de firma asimétrica en la aplicación.
+   - Effort: High, como complemento y no como sustituto único.
+
+### Recommendation
+Recomiendo **separar la iniciativa en al menos tres cambios SDD coordinados**, con un contrato de plataforma previo si hace falta compartir tipos/protocolo:
+
+1. **Protocolo de identidad y firma asimétrica**: primero gateway->Vault, luego llamadas internas una por una. Mantener JWT HS256 fuera de este corte salvo decisión explícita: el pedido apunta a HMAC entre servicios y JWT es la relación Auth->consumidores. Definir algoritmo, canonicalización, `keyId`, almacenamiento/distribución de claves, rotación, ventana de reloj, nonce, respuesta ante key desconocida y compatibilidad v1/v2. El receptor debe verificar antes de consumir claims y registrar replay sólo después de verificar.
+2. **Administración de policies por tenant**: `auth-api` debe seguir siendo fuente de verdad de tenant/membership y autorización administrativa; `zerotrust-api` debe evaluar/enforcear. Persistir policy versionada con estado publicado, auditoría, validación sintáctica y semántica, optimistic concurrency e invalidación/cache. El endpoint actual no debe quedar expuesto sin guardas. Empezar con APIs tenant-scoped para OWNER/ADMIN, y recién después integrar UI/generator LLM. TDD: tests de denegación cruzada de tenant, default deny, publicación/versiones, concurrencia y reinicio.
+3. **Separación de Notary y Audit**: extraer **Notary antes que Audit** porque Notary tiene una frontera más acotada y puede consumir hash/referencia de Vault mientras deja los documentos allí. Crear records propios y un contrato idempotente de emisión/verificación. Después extraer Audit usando eventos/outbox desde Vault y, sólo cuando el pipeline multi-servicio sea confiable, conectar Auth, Zero Trust, Billing y Notary. Durante la transición, evitar doble escritura no idempotente y preservar la cadena existente como evidencia histórica.
+
+Secuencia viable: (a) ADR/contratos y fixtures de interoperabilidad; (b) firma asimétrica gateway->Vault con dual-read/dual-write controlado y key rotation; (c) service-to-service restante; (d) policy persistence/admin y enforcement; (e) Notary records/service; (f) Audit ingestion/service; (g) UI/MCP y retirada de HMAC/legacy sólo tras métricas y rollback window. Cada fase debe ser una unidad revisable/autónoma, con PRs encadenados si el forecast supera 400 líneas; `chained_pr_strategy=ask-always` requiere decisión antes de apply.
+
+Dependencias principales: contrato de canonicalización compartido entre repositorios; gestión de claves/secretos en runtime; migrations de Auth y Vault; contrato de eventos e idempotency keys; observabilidad de `keyId`, policy version, decision reason y event correlation; coordinación de despliegue y rollback. Para separar cambios, publicar primero el contrato sin cambiar comportamiento.
+
+Comandos verificados en los manifests actuales: `cd auth/auth-api && npm test` y `npm run test:e2e`; `cd ZeroTrust/zerotrust-api && npm test` y `npm run test:e2e`; `cd securechain-vault/vault-api && yarn test` y `yarn test:e2e`; `cd billing/billing-api && npm run lint && npm run build`; `cd sytadel-app && npm run test` (Vitest, sujeto al script presente); `cd mcp-server && npm run typecheck && npm run build`. No se ejecutaron tests porque esta fase no implementa código y el modo TDD estricto reserva RED/GREEN/REFACTOR para apply.
+
+### Risks
+- Una clave privada comprometida permite firmar requests del servicio propietario; separar identidades por workload, usar key IDs, rotación/revocación y nunca compartir privadas.
+- Migrar HMAC sin protocolo versionado puede producir 401/403 masivos por diferencias de canonicalización, query/body, headers o relojes; conservar fixtures cross-repo y una ventana de compatibilidad acotada.
+- Mover sólo la firma gateway->Vault no elimina los otros HMAC de Auth/Billing/Vault; declarar explícitamente el alcance para no dar falsa sensación de migración completa.
+- La policy actual compilada tiene precedencia sobre entitlements y es volátil; persistirla sin definir precedencia, publicación, rollback y revocación puede abrir acceso o dejar tenants bloqueados.
+- Los endpoints `/policies/:tenantId` carecen de guardas visibles; convertirlos en administración remota requiere tenant scope, rol, validación de ownership y auditoría antes de habilitarlos.
+- Extraer Audit puede romper la cadena, ordering por tenant, retención y verificabilidad histórica; se necesita estrategia de backfill/inmutabilidad y outbox idempotente.
+- Extraer Notary desde `DocumentEntity`/`AnchorService` puede crear estados divergentes; el nuevo servicio debe ser dueño de records y lifecycle, no del archivo, y tratar Vault como fuente de hash/referencia durante la migración.
+- La iniciativa cruza cinco submódulos y compose; con el presupuesto de 400 líneas, un PR único es de alto riesgo cognitivo y operativo.
+- Defaults inseguros (`dev-insecure-*`, `change_me_zt_secret`) están presentes en compose local; producción debe fallar cerrado y los tests deben distinguir fixtures de desarrollo de configuración real.
+
+### Ready for Proposal
+No como cambio único. Sí para un proposal coordinador que cree tres cambios dependientes: `asymmetric-service-signing`, `tenant-zero-trust-policy-admin` y `extract-notary-audit` (preferentemente este último dividido en `extract-notary-api` y `extract-audit-api`). Antes de diseñar, el orchestrator debe confirmar si “HMAC compartido” incluye sólo gateway->Vault o también Auth/Billing/Vault service-to-service, y fijar el algoritmo/operador de claves; si no se confirma, el primer proposal debe limitarse al contrato y gateway->Vault.
