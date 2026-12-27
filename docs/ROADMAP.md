@@ -117,6 +117,7 @@ Estas brechas describen el trabajo futuro necesario para que los equipos externo
 - **🔮 `audit-api` transversal** — cuando 2+ servicios necesiten emitir eventos al mismo trail
 - **🔮 Stripe production + customer portal + overages** — validar el modelo comercial y los flujos operativos antes del lanzamiento
 - **🔮 SSO / OIDC / SAML** — priorizar cuando segmentos de clientes validados requieran federación
+- **🔮 AWS Bedrock como proveedor alternativo para Claude** — no agrega la garantía de "no-training" (ya cubierta por los Commercial Terms de Anthropic en la API directa); el driver real es compliance heredado de AWS (HIPAA BAA, SOC2, FedRAMP) y data residency dentro de la cuenta/VPC del cliente. Evaluar solo si aparece un prospect enterprise con ese requisito concreto
 - **🔮 MFA TOTP** — cuando M1 Passkeys resuelva el 80% del problema, TOTP queda como fallback secundario
 - **🔮 Proveedor blockchain para notary** — solo si los casos de uso validados lo requieren
 

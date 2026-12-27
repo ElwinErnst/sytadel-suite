@@ -107,6 +107,16 @@ services:
       DB_SYNC: "false"
       AUTH_JWT_ISSUER: auth
       AUTH_JWT_AUDIENCE: zerotrust-api
+      # Access tokens are signed RS256 (asymmetric). Only auth-api holds the
+      # private key; consumers verify via the JWKS endpoint below. In dev/test,
+      # auth-api generates an ephemeral RSA keypair when these are unset; in
+      # production, set them (PEM) via the gitignored root .env.
+      AUTH_JWT_PRIVATE_KEY: ${AUTH_JWT_PRIVATE_KEY:-}
+      AUTH_JWT_PUBLIC_KEY: ${AUTH_JWT_PUBLIC_KEY:-}
+      AUTH_JWT_KID: ${AUTH_JWT_KID:-dev}
+      # AUTH_JWT_ACCESS_SECRET is the LEGACY HS256 secret. Kept ONLY for the
+      # dual-validation transition window; remove it once all consumers are
+      # RS256-only (post-cutover). Refresh tokens still use HS256 (below).
       AUTH_JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dev-insecure-access-secret}
       AUTH_JWT_REFRESH_SECRET: ${AUTH_JWT_REFRESH_SECRET:-dev-insecure-refresh-secret}
       AUTH_JWT_ACCESS_EXPIRES_IN: 15m
@@ -215,6 +225,10 @@ services:
       DB_NAME: zerotrust
       ZT_JWT_ISSUER: auth
       ZT_JWT_AUDIENCE: zerotrust-api
+      # Verify access tokens via auth-api's JWKS (RS256). Resolves by `kid`.
+      ZT_JWKS_URL: ${ZT_JWKS_URL:-http://auth-api:3001/api/.well-known/jwks.json}
+      # LEGACY HS256 secret — kept ONLY for the dual-validation window; remove
+      # once auth-api signs RS256-only and the window (>15m) has passed.
       ZT_JWT_HS256_SECRET: ${JWT_ACCESS_SECRET:-dev-insecure-access-secret}
       ZT_HMAC_SECRET: ${ZT_HMAC_SECRET:-dev-insecure-zt-hmac-secret}
       # Outbound signing mode for the gateway->Vault hop. Default "hmac" keeps
@@ -270,6 +284,10 @@ services:
       DB_SYNC: "false"
       BILLING_JWT_ISSUER: auth
       BILLING_JWT_AUDIENCE: zerotrust-api
+      # Verify access tokens via auth-api's JWKS (RS256). Resolves by `kid`.
+      BILLING_JWKS_URL: ${BILLING_JWKS_URL:-http://auth-api:3001/api/.well-known/jwks.json}
+      # LEGACY HS256 secret — kept ONLY for the dual-validation window; remove
+      # once auth-api signs RS256-only and the window (>15m) has passed.
       BILLING_JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dev-insecure-access-secret}
       AUTH_DIRECTORY_BASE_URL: http://auth-api:3001/api
       AUTH_DIRECTORY_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-dev-insecure-internal-secret}
